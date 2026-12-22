@@ -1,0 +1,17 @@
+# Add explicitly approved public URLs on manavrachna.edu.in, one per line.
+# The fetcher does not follow links or redirects.
+https://manavrachna.edu.in/about-us/overview
+https://manavrachna.edu.in/about-us/accreditation-and-ranking
+https://manavrachna.edu.in/admissions/mrnat
+https://manavrachna.edu.in/admissions/online-admission-process
+https://manavrachna.edu.in/admissions/eligibility-courses-fee-structure
+https://manavrachna.edu.in/admissions/faq
+https://manavrachna.edu.in/admissions/financial-aid-and-scholarships
+https://manavrachna.edu.in/admissions/refund-policy
+https://manavrachna.edu.in/admissions/procedure-for-change-of-program
+https://manavrachna.edu.in/admissions/international-admissions
+https://manavrachna.edu.in/admissions/educational-loan
+https://manavrachna.edu.in/admissions/syllabus
+https://manavrachna.edu.in/research-and-innovation/research-clusters
+https://manavrachna.edu.in/research-and-innovation/incubation
+https://manavrachna.edu.in/student-support/it-cell

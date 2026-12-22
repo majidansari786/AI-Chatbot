@@ -1,0 +1,15 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+chat_history.json
+chat_history.tmp
+evaluation_results.csv
+evaluation_documents/
+evaluation_runs/
+knowledge_graph.json
+portal_state.json
+portal_state.tmp
+portal_cache/
+portal_faiss_index/
+faiss_index/
