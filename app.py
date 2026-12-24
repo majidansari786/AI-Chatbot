@@ -1,9 +1,11 @@
 import hashlib
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
+import bcrypt
 import streamlit as st
 from langchain_core.messages import AIMessage, HumanMessage
 from openai import APIError
@@ -12,12 +14,117 @@ import prompt
 from embedder import BASE_DIR
 from prompt import handle_user_query, rebuild_knowledge_base
 
+# ---------------------------------------------------------------------------
+# Session-based authentication & RBAC
+# ---------------------------------------------------------------------------
+
+
+def _load_auth_config():
+    """Load bcrypt-hashed credentials from st.secrets (deployment) or .env (local).
+
+    Returns (credentials, admin_users) where credentials maps username -> bcrypt
+    hash and admin_users is the set of usernames with the admin role.
+    GROQ_API_KEY is deliberately not touched here; it stays in its own secret.
+    """
+    credentials = {}
+    admin_users = {"admin"}
+
+    # st.secrets takes precedence in deployed Streamlit environments.
+    try:
+        if "credentials" in st.secrets:
+            for username in st.secrets["credentials"]:
+                credentials[str(username)] = str(st.secrets["credentials"][username])
+    except Exception:
+        pass
+    try:
+        raw_admins = st.secrets.get("admin_users", None)
+        if raw_admins:
+            admin_users = {str(u) for u in raw_admins}
+    except Exception:
+        pass
+
+    # .env / environment variables for local development.
+    for env_var, username in (
+        ("ADMIN_PASSWORD_HASH", "admin"),
+        ("USER_PASSWORD_HASH", "user"),
+    ):
+        value = os.getenv(env_var)
+        if value:
+            credentials[username] = value
+
+    raw_admin_users = os.getenv("ADMIN_USERS")
+    if raw_admin_users:
+        admin_users = {u.strip() for u in raw_admin_users.split(",") if u.strip()}
+
+    return credentials, admin_users
+
+
+def _verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        return bcrypt.checkpw(password.encode("utf-8"), stored_hash.encode("utf-8"))
+    except (ValueError, TypeError):
+        return False
+
+
+def is_admin() -> bool:
+    """True when the current session is authenticated as an admin."""
+    return (
+        st.session_state.get("authenticated")
+        and st.session_state.get("user_role") == "admin"
+    )
+
+
+def require_role(role: str) -> None:
+    """Gate the current run to the given role; show an error and stop otherwise."""
+    if not st.session_state.get("authenticated"):
+        st.error("Please log in to continue.")
+        st.stop()
+    if st.session_state.get("user_role") != role:
+        st.error(f"This action requires the {role} role.")
+        st.stop()
+
+
+def _render_login_form() -> None:
+    st.title("🔐 Xavier AI — Sign in")
+    credentials, admin_users = _load_auth_config()
+    username = st.text_input("Username")
+    password = st.text_input("Password", type="password")
+    if st.button("Sign in", use_container_width=True):
+        stored_hash = credentials.get(username)
+        if stored_hash and _verify_password(password, stored_hash):
+            st.session_state.authenticated = True
+            st.session_state.username = username
+            st.session_state.user_role = (
+                "admin" if username in admin_users else "user"
+            )
+            st.rerun()
+        else:
+            st.error("Invalid username or password.")
+    st.caption(
+        "Configure credentials in st.secrets ([credentials] table) or via "
+        "ADMIN_PASSWORD_HASH / USER_PASSWORD_HASH in .env."
+    )
+
+
 st.set_page_config(
     page_title="Xavier AI Assistant",
     page_icon="🤖",
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+# Auth session-state defaults.
+if "authenticated" not in st.session_state:
+    st.session_state.authenticated = False
+if "user_role" not in st.session_state:
+    st.session_state.user_role = None
+if "username" not in st.session_state:
+    st.session_state.username = None
+
+# Login gate: nothing below this runs until the user signs in.
+if not st.session_state.get("authenticated"):
+    _render_login_form()
+    st.stop()
 
 CHAT_HISTORY_FILE = BASE_DIR / "chat_history.json"
 WELCOME_MESSAGE = "Hello! I can answer questions using the documents you upload."
@@ -105,13 +212,17 @@ if prompt.index_update_error:
     st.warning(f"Document index update issues: {prompt.index_update_error}")
 
 st.sidebar.title("Xavier")
-if st.sidebar.button("＋ New chat", use_container_width=True):
-    if has_user_message(current_chat):
-        new_id = str(uuid4())
-        st.session_state.chats[new_id] = create_chat()
-        st.session_state.current_chat_id = new_id
-        save_chats()
-    st.rerun()
+if is_admin():
+    if st.sidebar.button("＋ New chat", use_container_width=True):
+        require_role("admin")
+        if has_user_message(current_chat):
+            new_id = str(uuid4())
+            st.session_state.chats[new_id] = create_chat()
+            st.session_state.current_chat_id = new_id
+            save_chats()
+        st.rerun()
+else:
+    st.sidebar.caption("＋ New chat is admin-only.")
 
 st.sidebar.subheader("Chat history")
 for chat_id, chat in sorted(
@@ -127,16 +238,21 @@ for chat_id, chat in sorted(
         st.rerun()
 
 st.sidebar.divider()
-st.sidebar.subheader("Add documents")
-uploaded_files = [
-    ("pdf", st.sidebar.file_uploader("PDF", type=["pdf"]), "pdf"),
-    ("docx", st.sidebar.file_uploader("DOCX", type=["docx"]), "docx"),
-    ("excel", st.sidebar.file_uploader("Excel", type=["xlsx", "xls"]), "excel"),
-]
-image_upload = st.sidebar.file_uploader(
-    "Image (not indexed yet)",
-    type=["png", "jpg", "jpeg"],
-)
+uploaded_files = []
+image_upload = None
+if is_admin():
+    st.sidebar.subheader("Add documents")
+    uploaded_files = [
+        ("pdf", st.sidebar.file_uploader("PDF", type=["pdf"]), "pdf"),
+        ("docx", st.sidebar.file_uploader("DOCX", type=["docx"]), "docx"),
+        ("excel", st.sidebar.file_uploader("Excel", type=["xlsx", "xls"]), "excel"),
+    ]
+    image_upload = st.sidebar.file_uploader(
+        "Image (not indexed yet)",
+        type=["png", "jpg", "jpeg"],
+    )
+else:
+    st.sidebar.caption("Document upload and index rebuild are admin-only.")
 
 st.title("🤖 Xavier AI — Chat with Documents")
 
@@ -203,17 +319,21 @@ for file_type, uploaded_file, folder_name in uploaded_files:
 if image_upload is not None:
     st.info("Image uploads are not currently indexed. Upload PDF, DOCX, or Excel documents.")
 
-with st.sidebar.expander("Evaluation"):
-    st.caption("The built-in benchmark expects the original two PDF filenames. Edit evaluation.py for your corpus.")
-    if st.button("Run evaluation", disabled=prompt.qa_chain is None):
-        from evaluation import run_benchmark
+if is_admin():
+    with st.sidebar.expander("Evaluation"):
+        st.caption("The built-in benchmark expects the original two PDF filenames. Edit evaluation.py for your corpus.")
+        if st.button("Run evaluation", disabled=prompt.qa_chain is None):
+            require_role("admin")
+            from evaluation import run_benchmark
 
-        try:
-            with st.spinner("Running live evaluation questions..."):
-                rows, fallback_rows, summary = run_benchmark()
-            st.session_state.evaluation = (rows, fallback_rows, summary)
-        except (APIError, OSError, RuntimeError, ValueError) as exc:
-            st.error(f"Evaluation failed: {exc}")
+            try:
+                with st.spinner("Running live evaluation questions..."):
+                    rows, fallback_rows, summary = run_benchmark()
+                st.session_state.evaluation = (rows, fallback_rows, summary)
+            except (APIError, OSError, RuntimeError, ValueError) as exc:
+                st.error(f"Evaluation failed: {exc}")
+else:
+    st.sidebar.caption("Evaluation is admin-only.")
 
 if "evaluation" in st.session_state:
     rows, fallback_rows, summary = st.session_state.evaluation
