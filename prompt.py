@@ -1,4 +1,5 @@
 import os
+import re
 
 import dotenv
 from langchain_classic.chains import RetrievalQA
@@ -43,6 +44,19 @@ only to resolve references and omitted context. Do not answer it. Preserve its m
 language. Return only the rewritten question.""",
     ),
     ("human", "Recent conversation:\n{history}\n\nLatest question:\n{question}"),
+])
+
+FOLLOW_UP_PROMPT = ChatPromptTemplate.from_messages([
+    (
+        "system",
+        """You are Xavier, a document-grounded assistant.
+Given an assistant's answer and the document context it was based on, suggest
+2 or 3 short follow-up questions a user would likely ask next to continue the
+conversation. Base the questions on the answer and context. Do not repeat the
+question that produced this answer. Return only the questions, one per line,
+without numbering or bullets.""",
+    ),
+    ("human", "Answer:\n{answer}\n\nDocument context:\n{context}"),
 ])
 
 
@@ -255,3 +269,31 @@ def handle_user_query(query: str, history=None) -> dict:
         "sources": result["sources"],
         "route": result["route"],
     }
+
+
+def generate_follow_up_questions(answer: str, context: str = "") -> list[str]:
+    """Suggest 2-3 follow-up questions derived from an answer and its context.
+
+    Uses the configured Groq LLM. Returns an empty list when no API key is
+    configured or when question generation fails, so the chat flow never breaks.
+    """
+    if not GROQ_API_KEY:
+        return []
+    llm = _create_llm()
+    if llm is None:
+        return []
+    try:
+        response = llm.invoke(
+            FOLLOW_UP_PROMPT.format_messages(answer=answer, context=context)
+        )
+        content = response.content if isinstance(response.content, str) else ""
+        questions = [line.strip() for line in content.splitlines() if line.strip()]
+        cleaned = []
+        for question in questions:
+            question = re.sub(r"^\s*(\d+[\.\)]|[-•*])\s*", "", question).strip()
+            if question:
+                cleaned.append(question)
+        return cleaned[:3]
+    except (APIError, OSError, RuntimeError, ValueError) as exc:
+        print(f"[Follow-up] Failed to generate follow-up questions: {exc}")
+        return []
