@@ -1,9 +1,12 @@
+import glob
 import hashlib
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
+import bcrypt
 import streamlit as st
 from langchain_core.messages import AIMessage, HumanMessage
 from openai import APIError
@@ -12,6 +15,98 @@ import prompt
 from embedder import BASE_DIR
 from prompt import handle_user_query, rebuild_knowledge_base
 
+# ---------------------------------------------------------------------------
+# Session-based authentication & RBAC
+# ---------------------------------------------------------------------------
+
+
+def _load_auth_config():
+    """Load bcrypt-hashed credentials from st.secrets (deployment) or .env (local).
+
+    Returns (credentials, admin_users) where credentials maps username -> bcrypt
+    hash and admin_users is the set of usernames with the admin role.
+    GROQ_API_KEY is deliberately not touched here; it stays in its own secret.
+    """
+    credentials = {}
+    admin_users = {"admin"}
+
+    # st.secrets takes precedence in deployed Streamlit environments.
+    try:
+        if "credentials" in st.secrets:
+            for username in st.secrets["credentials"]:
+                credentials[str(username)] = str(st.secrets["credentials"][username])
+    except Exception:
+        pass
+    try:
+        raw_admins = st.secrets.get("admin_users", None)
+        if raw_admins:
+            admin_users = {str(u) for u in raw_admins}
+    except Exception:
+        pass
+
+    # .env / environment variables for local development.
+    for env_var, username in (
+        ("ADMIN_PASSWORD_HASH", "admin"),
+        ("USER_PASSWORD_HASH", "user"),
+    ):
+        value = os.getenv(env_var)
+        if value:
+            credentials[username] = value
+
+    raw_admin_users = os.getenv("ADMIN_USERS")
+    if raw_admin_users:
+        admin_users = {u.strip() for u in raw_admin_users.split(",") if u.strip()}
+
+    return credentials, admin_users
+
+
+def _verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        return bcrypt.checkpw(password.encode("utf-8"), stored_hash.encode("utf-8"))
+    except (ValueError, TypeError):
+        return False
+
+
+def is_admin() -> bool:
+    """True when the current session is authenticated as an admin."""
+    return (
+        st.session_state.get("authenticated")
+        and st.session_state.get("user_role") == "admin"
+    )
+
+
+def require_role(role: str) -> None:
+    """Gate the current run to the given role; show an error and stop otherwise."""
+    if not st.session_state.get("authenticated"):
+        st.error("Please log in to continue.")
+        st.stop()
+    if st.session_state.get("user_role") != role:
+        st.error(f"This action requires the {role} role.")
+        st.stop()
+
+
+def _render_login_form() -> None:
+    st.title("🔐 Xavier AI — Sign in")
+    credentials, admin_users = _load_auth_config()
+    username = st.text_input("Username")
+    password = st.text_input("Password", type="password")
+    if st.button("Sign in", use_container_width=True):
+        stored_hash = credentials.get(username)
+        if stored_hash and _verify_password(password, stored_hash):
+            st.session_state.authenticated = True
+            st.session_state.username = username
+            st.session_state.user_role = (
+                "admin" if username in admin_users else "user"
+            )
+            st.rerun()
+        else:
+            st.error("Invalid username or password.")
+    st.caption(
+        "Configure credentials in st.secrets ([credentials] table) or via "
+        "ADMIN_PASSWORD_HASH / USER_PASSWORD_HASH in .env."
+    )
+
+
 st.set_page_config(
     page_title="Xavier AI Assistant",
     page_icon="🤖",
@@ -19,8 +114,32 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-CHAT_HISTORY_FILE = BASE_DIR / "chat_history.json"
+# Auth session-state defaults.
+if "authenticated" not in st.session_state:
+    st.session_state.authenticated = False
+if "user_role" not in st.session_state:
+    st.session_state.user_role = None
+if "username" not in st.session_state:
+    st.session_state.username = None
+
+# Login gate: nothing below this runs until the user signs in.
+if not st.session_state.get("authenticated"):
+    _render_login_form()
+    st.stop()
+
 WELCOME_MESSAGE = "Hello! I can answer questions using the documents you upload."
+
+
+def chat_history_file_for(username=None):
+    """Return the chat history file for the given authenticated user.
+
+    Each user gets their own file (chat_history_<username>.json) so users only
+    ever see their own chats. Falls back to the shared chat_history.json when no
+    username is available.
+    """
+    if username:
+        return BASE_DIR / f"chat_history_{username}.json"
+    return BASE_DIR / "chat_history.json"
 
 
 def create_chat():
@@ -32,10 +151,12 @@ def create_chat():
 
 
 def load_chats():
-    if not CHAT_HISTORY_FILE.is_file():
+    username = st.session_state.get("username")
+    history_file = chat_history_file_for(username)
+    if not history_file.is_file():
         return {}
     try:
-        saved = json.loads(CHAT_HISTORY_FILE.read_text(encoding="utf-8"))
+        saved = json.loads(history_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         st.warning(f"Could not read saved chat history: {exc}")
         return {}
@@ -72,19 +193,41 @@ def save_chats():
         }
         for chat_id, chat in st.session_state.chats.items()
     }
-    temporary_path = CHAT_HISTORY_FILE.with_suffix(".tmp")
+    username = st.session_state.get("username")
+    history_file = chat_history_file_for(username)
+    temporary_path = history_file.with_suffix(".tmp")
     try:
         temporary_path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        temporary_path.replace(CHAT_HISTORY_FILE)
+        temporary_path.replace(history_file)
     except OSError as exc:
         st.error(f"Could not save chat history: {exc}")
 
 
 def has_user_message(chat):
     return any(isinstance(message, HumanMessage) for message in chat["messages"])
+
+
+def render_follow_up_buttons(chat_id, message_index, questions):
+    """Render clickable suggested follow-up questions below an assistant answer.
+
+    Clicking a button stores the question in session state and reruns the app so
+    it is submitted exactly like a message typed into the chat input.
+    """
+    if not questions:
+        return
+    st.markdown("**Suggested follow-up questions:**")
+    columns = st.columns(len(questions))
+    for position, question in enumerate(questions):
+        if columns[position].button(
+            question,
+            key=f"followup_{chat_id}_{message_index}_{position}",
+            use_container_width=True,
+        ):
+            st.session_state.pending_follow_up = question
+            st.rerun()
 
 
 if "chats" not in st.session_state:
@@ -98,6 +241,11 @@ if st.session_state.current_chat_id not in st.session_state.chats:
     st.session_state.current_chat_id = next(iter(st.session_state.chats))
 current_chat = st.session_state.chats[st.session_state.current_chat_id]
 
+if "follow_ups" not in st.session_state:
+    st.session_state.follow_ups = {}
+if "pending_follow_up" not in st.session_state:
+    st.session_state.pending_follow_up = None
+
 prompt.initialize_knowledge_graph()
 if prompt.graph_update_error:
     st.warning(f"Knowledge graph update issues: {prompt.graph_update_error}")
@@ -105,13 +253,17 @@ if prompt.index_update_error:
     st.warning(f"Document index update issues: {prompt.index_update_error}")
 
 st.sidebar.title("Xavier")
-if st.sidebar.button("＋ New chat", use_container_width=True):
-    if has_user_message(current_chat):
-        new_id = str(uuid4())
-        st.session_state.chats[new_id] = create_chat()
-        st.session_state.current_chat_id = new_id
-        save_chats()
-    st.rerun()
+if is_admin():
+    if st.sidebar.button("＋ New chat", use_container_width=True):
+        require_role("admin")
+        if has_user_message(current_chat):
+            new_id = str(uuid4())
+            st.session_state.chats[new_id] = create_chat()
+            st.session_state.current_chat_id = new_id
+            save_chats()
+        st.rerun()
+else:
+    st.sidebar.caption("＋ New chat is admin-only.")
 
 st.sidebar.subheader("Chat history")
 for chat_id, chat in sorted(
@@ -127,25 +279,86 @@ for chat_id, chat in sorted(
         st.rerun()
 
 st.sidebar.divider()
-st.sidebar.subheader("Add documents")
-uploaded_files = [
-    ("pdf", st.sidebar.file_uploader("PDF", type=["pdf"]), "pdf"),
-    ("docx", st.sidebar.file_uploader("DOCX", type=["docx"]), "docx"),
-    ("excel", st.sidebar.file_uploader("Excel", type=["xlsx", "xls"]), "excel"),
-]
-image_upload = st.sidebar.file_uploader(
-    "Image (not indexed yet)",
-    type=["png", "jpg", "jpeg"],
-)
+uploaded_files = []
+image_upload = None
+if is_admin():
+    st.sidebar.subheader("Add documents")
+    uploaded_files = [
+        ("pdf", st.sidebar.file_uploader("PDF", type=["pdf"]), "pdf"),
+        ("docx", st.sidebar.file_uploader("DOCX", type=["docx"]), "docx"),
+        ("excel", st.sidebar.file_uploader("Excel", type=["xlsx", "xls"]), "excel"),
+    ]
+    image_upload = st.sidebar.file_uploader(
+        "Image (not indexed yet)",
+        type=["png", "jpg", "jpeg"],
+    )
+else:
+    st.sidebar.caption("Document upload and index rebuild are admin-only.")
+
+st.sidebar.divider()
+with st.sidebar.expander("🕸️ Knowledge Graph", expanded=False):
+    kg = getattr(prompt, "knowledge_graph", None)
+    if kg is None or kg.number_of_nodes() == 0:
+        st.caption("No knowledge graph data available.")
+    else:
+        try:
+            nodes = [
+                {"entity": node_id, "name": attributes.get("name", node_id)}
+                for node_id, attributes in sorted(kg.nodes(data=True))
+            ]
+            relationships = [
+                {
+                    "source": source,
+                    "relation": attributes.get("relation", ""),
+                    "target": target,
+                    "source_file": attributes.get("source_file", ""),
+                    "chunk_id": attributes.get("chunk_id", ""),
+                }
+                for source, target, key, attributes in sorted(
+                    kg.edges(keys=True, data=True),
+                    key=lambda edge: (edge[0], edge[1], edge[2]),
+                )
+            ]
+            st.write(
+                f"{kg.number_of_nodes()} entities · {kg.number_of_edges()} relationships"
+            )
+            st.write("**Entities**")
+            st.write(nodes)
+            st.write("**Relationships**")
+            st.write(relationships)
+        except Exception as exc:  # pragma: no cover - visualization is best-effort
+            st.caption(f"Could not render knowledge graph: {exc}")
+
+if is_admin():
+    st.sidebar.divider()
+    st.sidebar.subheader("👥 All users' chat histories")
+    user_files = sorted(glob.glob(str(BASE_DIR / "chat_history_*.json")))
+    if not user_files:
+        st.sidebar.caption("No per-user chat history files found.")
+    for path in user_files:
+        username = Path(path).stem[len("chat_history_"):]
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            count = len(data)
+        except Exception:
+            count = 0
+        st.sidebar.caption(f"{username}: {count} chat(s)")
 
 st.title("🤖 Xavier AI — Chat with Documents")
 
 with st.container():
-    for message in current_chat["messages"]:
+    for index, message in enumerate(current_chat["messages"]):
         role = "user" if isinstance(message, HumanMessage) else "assistant"
         avatar = "🧑" if role == "user" else "🤖"
         with st.chat_message(role, avatar=avatar):
             st.markdown(message.content)
+            if role == "assistant":
+                follow_up_questions = (
+                    st.session_state.follow_ups.get(current_chat_id, {}).get(index, [])
+                )
+                render_follow_up_buttons(
+                    current_chat_id, index, follow_up_questions
+                )
 
 for file_type, uploaded_file, folder_name in uploaded_files:
     if uploaded_file is None:
@@ -203,17 +416,21 @@ for file_type, uploaded_file, folder_name in uploaded_files:
 if image_upload is not None:
     st.info("Image uploads are not currently indexed. Upload PDF, DOCX, or Excel documents.")
 
-with st.sidebar.expander("Evaluation"):
-    st.caption("The built-in benchmark expects the original two PDF filenames. Edit evaluation.py for your corpus.")
-    if st.button("Run evaluation", disabled=prompt.qa_chain is None):
-        from evaluation import run_benchmark
+if is_admin():
+    with st.sidebar.expander("Evaluation"):
+        st.caption("The built-in benchmark expects the original two PDF filenames. Edit evaluation.py for your corpus.")
+        if st.button("Run evaluation", disabled=prompt.qa_chain is None):
+            require_role("admin")
+            from evaluation import run_benchmark
 
-        try:
-            with st.spinner("Running live evaluation questions..."):
-                rows, fallback_rows, summary = run_benchmark()
-            st.session_state.evaluation = (rows, fallback_rows, summary)
-        except (APIError, OSError, RuntimeError, ValueError) as exc:
-            st.error(f"Evaluation failed: {exc}")
+            try:
+                with st.spinner("Running live evaluation questions..."):
+                    rows, fallback_rows, summary = run_benchmark()
+                st.session_state.evaluation = (rows, fallback_rows, summary)
+            except (APIError, OSError, RuntimeError, ValueError) as exc:
+                st.error(f"Evaluation failed: {exc}")
+else:
+    st.sidebar.caption("Evaluation is admin-only.")
 
 if "evaluation" in st.session_state:
     rows, fallback_rows, summary = st.session_state.evaluation
@@ -232,19 +449,29 @@ if "evaluation" in st.session_state:
     st.dataframe(rows, use_container_width=True)
     st.dataframe(fallback_rows, use_container_width=True)
 
+pending_follow_up = st.session_state.pop("pending_follow_up", None)
 user_input = st.chat_input("Ask about your documents...")
-if user_input:
-    current_chat["messages"].append(HumanMessage(content=user_input))
+effective_input = pending_follow_up or user_input
+
+if effective_input:
+    # Clear stale suggestions from a previous turn before processing this input.
+    st.session_state.follow_up_questions = []
+    current_chat["messages"].append(HumanMessage(content=effective_input))
+
     if current_chat["title"] == "New chat":
-        current_chat["title"] = user_input[:40] + ("..." if len(user_input) > 40 else "")
+        current_chat["title"] = effective_input[:40] + (
+            "..." if len(effective_input) > 40 else ""
+        )
     save_chats()
 
     with st.chat_message("user", avatar="🧑"):
-        st.markdown(user_input)
+        st.markdown(effective_input)
     with st.chat_message("assistant", avatar="🤖"):
         with st.spinner("Searching your documents and generating an answer..."):
             try:
-                result = handle_user_query(user_input, current_chat["messages"][:-1])
+                result = handle_user_query(
+                    effective_input, current_chat["messages"][:-1]
+                )
             except (APIError, OSError, RuntimeError, ValueError) as exc:
                 error_message = prompt.safe_error_message(exc)
                 st.error(f"Request failed: {error_message}")
@@ -256,6 +483,17 @@ if user_input:
                 sources = result["sources"]
                 route = result["route"]
                 st.markdown(answer)
+                follow_up_questions = prompt.generate_follow_up_questions(
+                    answer,
+                    context=" | ".join(sources) if sources else "",
+                )
+                assistant_index = len(current_chat["messages"])
+                st.session_state.follow_ups.setdefault(current_chat_id, {})[
+                    assistant_index
+                ] = follow_up_questions
+                render_follow_up_buttons(
+                    current_chat_id, assistant_index, follow_up_questions
+                )
             st.caption(f"Route: {route}")
             with st.expander("📚 Sources"):
                 if sources:
@@ -269,3 +507,5 @@ if user_input:
     )
     current_chat["messages"].append(AIMessage(content=answer))
     save_chats()
+
+
