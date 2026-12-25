@@ -214,6 +214,26 @@ def has_user_message(chat):
     return any(isinstance(message, HumanMessage) for message in chat["messages"])
 
 
+def render_follow_up_buttons(chat_id, message_index, questions):
+    """Render clickable suggested follow-up questions below an assistant answer.
+
+    Clicking a button stores the question in session state and reruns the app so
+    it is submitted exactly like a message typed into the chat input.
+    """
+    if not questions:
+        return
+    st.markdown("**Suggested follow-up questions:**")
+    columns = st.columns(len(questions))
+    for position, question in enumerate(questions):
+        if columns[position].button(
+            question,
+            key=f"followup_{chat_id}_{message_index}_{position}",
+            use_container_width=True,
+        ):
+            st.session_state.pending_follow_up = question
+            st.rerun()
+
+
 if "chats" not in st.session_state:
     st.session_state.chats = load_chats()
     if not st.session_state.chats:
@@ -224,6 +244,11 @@ if "chats" not in st.session_state:
 if st.session_state.current_chat_id not in st.session_state.chats:
     st.session_state.current_chat_id = next(iter(st.session_state.chats))
 current_chat = st.session_state.chats[st.session_state.current_chat_id]
+
+if "follow_ups" not in st.session_state:
+    st.session_state.follow_ups = {}
+if "pending_follow_up" not in st.session_state:
+    st.session_state.pending_follow_up = None
 
 prompt.initialize_knowledge_graph()
 if prompt.graph_update_error:
@@ -333,11 +358,18 @@ if is_admin():
 st.title("🤖 Xavier AI — Chat with Documents")
 
 with st.container():
-    for message in current_chat["messages"]:
+    for index, message in enumerate(current_chat["messages"]):
         role = "user" if isinstance(message, HumanMessage) else "assistant"
         avatar = "🧑" if role == "user" else "🤖"
         with st.chat_message(role, avatar=avatar):
             st.markdown(message.content)
+            if role == "assistant":
+                follow_up_questions = (
+                    st.session_state.follow_ups.get(current_chat_id, {}).get(index, [])
+                )
+                render_follow_up_buttons(
+                    current_chat_id, index, follow_up_questions
+                )
 
 for file_type, uploaded_file, folder_name in uploaded_files:
     if uploaded_file is None:
@@ -428,8 +460,6 @@ if "evaluation" in st.session_state:
     st.dataframe(rows, use_container_width=True)
     st.dataframe(fallback_rows, use_container_width=True)
 
-# A follow-up question chosen from the suggested questions takes precedence
-# over freshly typed input.
 pending_follow_up = st.session_state.pop("pending_follow_up", None)
 user_input = st.chat_input("Ask about your documents...")
 effective_input = pending_follow_up or user_input
@@ -438,6 +468,7 @@ if effective_input:
     # Clear stale suggestions from a previous turn before processing this input.
     st.session_state.follow_up_questions = []
     current_chat["messages"].append(HumanMessage(content=effective_input))
+
     if current_chat["title"] == "New chat":
         current_chat["title"] = effective_input[:40] + (
             "..." if len(effective_input) > 40 else ""
@@ -463,6 +494,17 @@ if effective_input:
                 sources = result["sources"]
                 route = result["route"]
                 st.markdown(answer)
+                follow_up_questions = prompt.generate_follow_up_questions(
+                    answer,
+                    context=" | ".join(sources) if sources else "",
+                )
+                assistant_index = len(current_chat["messages"])
+                st.session_state.follow_ups.setdefault(current_chat_id, {})[
+                    assistant_index
+                ] = follow_up_questions
+                render_follow_up_buttons(
+                    current_chat_id, assistant_index, follow_up_questions
+                )
             st.caption(f"Route: {route}")
             with st.expander("📚 Sources"):
                 if sources:
@@ -477,26 +519,4 @@ if effective_input:
     current_chat["messages"].append(AIMessage(content=answer))
     save_chats()
 
-    # Generate suggested follow-up questions derived from the answer content
-    # and sources, so the user can keep the conversation going with one click.
-    try:
-        suggestions = prompt.suggest_follow_up_questions(
-            effective_input, answer, sources
-        )
-    except Exception:
-        suggestions = []
-    st.session_state.follow_up_questions = suggestions
 
-# Render suggested follow-up questions as clickable buttons.
-suggestions = st.session_state.get("follow_up_questions") or []
-if suggestions:
-    st.caption("Suggested follow-up questions:")
-    columns = st.columns(min(3, len(suggestions)))
-    for index, suggestion in enumerate(suggestions):
-        if columns[index % len(columns)].button(
-            suggestion,
-            key=f"followup_{st.session_state.current_chat_id}_{index}",
-            use_container_width=True,
-        ):
-            st.session_state.pending_follow_up = suggestion
-            st.rerun()

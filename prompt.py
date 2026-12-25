@@ -47,6 +47,19 @@ language. Return only the rewritten question.""",
     ("human", "Recent conversation:\n{history}\n\nLatest question:\n{question}"),
 ])
 
+FOLLOW_UP_PROMPT = ChatPromptTemplate.from_messages([
+    (
+        "system",
+        """You are Xavier, a document-grounded assistant.
+Given an assistant's answer and the document context it was based on, suggest
+2 or 3 short follow-up questions a user would likely ask next to continue the
+conversation. Base the questions on the answer and context. Do not repeat the
+question that produced this answer. Return only the questions, one per line,
+without numbering or bullets.""",
+    ),
+    ("human", "Answer:\n{answer}\n\nDocument context:\n{context}"),
+])
+
 
 def _create_llm():
     return create_answer_llm(GROQ_API_KEY)
@@ -289,49 +302,29 @@ def handle_user_query(query: str, history=None) -> dict:
     }
 
 
-FOLLOW_UP_PROMPT = ChatPromptTemplate.from_messages([
-    (
-        "system",
-        """You are Xavier, a helpful document-grounded assistant.
-Given a user's question, the assistant's answer, and the sources used, generate
-2-3 short, relevant follow-up questions the user might ask next to continue the
-conversation. Base them on the answer content and the available sources. Do not
-repeat the original question. Return only the questions, one per line, without
-numbering, bullets, or extra preamble.""",
-    ),
-    ("human", "Question: {question}\n\nAnswer: {answer}\n\nSources: {sources}"),
-])
+def generate_follow_up_questions(answer: str, context: str = "") -> list[str]:
+    """Suggest 2-3 follow-up questions derived from an answer and its context.
 
-
-def suggest_follow_up_questions(question, answer, sources):
-    """Generate 2-3 suggested follow-up questions from an answer and its sources.
-
-    Returns a list of short question strings (up to 3). Returns an empty list
-    when the LLM is unavailable or generation fails, so the caller can degrade
-    gracefully without breaking the chat flow.
+    Uses the configured Groq LLM. Returns an empty list when no API key is
+    configured or when question generation fails, so the chat flow never breaks.
     """
     if not GROQ_API_KEY:
         return []
     llm = _create_llm()
     if llm is None:
         return []
-    sources_text = ", ".join(sources) if sources else "none"
     try:
         response = llm.invoke(
-            FOLLOW_UP_PROMPT.format_messages(
-                question=question,
-                answer=answer,
-                sources=sources_text,
-            )
+            FOLLOW_UP_PROMPT.format_messages(answer=answer, context=context)
         )
-    except Exception:
+        content = response.content if isinstance(response.content, str) else ""
+        questions = [line.strip() for line in content.splitlines() if line.strip()]
+        cleaned = []
+        for question in questions:
+            question = re.sub(r"^\s*(\d+[\.\)]|[-•*])\s*", "", question).strip()
+            if question:
+                cleaned.append(question)
+        return cleaned[:3]
+    except (APIError, OSError, RuntimeError, ValueError) as exc:
+        print(f"[Follow-up] Failed to generate follow-up questions: {exc}")
         return []
-    content = getattr(response, "content", "") or ""
-    if not isinstance(content, str) or not content.strip():
-        return []
-    suggestions = []
-    for line in content.splitlines():
-        line = re.sub(r"^[\d\-\*\.\s]+", "", line).strip()
-        if line and line.lower() != question.strip().lower() and len(suggestions) < 3:
-            suggestions.append(line)
-    return suggestions
