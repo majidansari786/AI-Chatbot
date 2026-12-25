@@ -100,7 +100,16 @@ def _read_index_manifest():
         or not all(isinstance(source, str) for source in payload["sources"])
         or not isinstance(payload.get("hashes"), dict)
         or not all(
-            isinstance(source, str) and isinstance(digest, str)
+            isinstance(source, str)
+            and (
+                isinstance(digest, str)
+                or (
+                    isinstance(digest, dict)
+                    and isinstance(digest.get("hash"), str)
+                    and isinstance(digest.get("size"), int)
+                    and isinstance(digest.get("mtime"), (int, float))
+                )
+            )
             for source, digest in payload["hashes"].items()
         )
         or not isinstance(payload.get("files"), dict)
@@ -151,17 +160,35 @@ def _persist_index_manifest(sources, hashes, files):
     return True
 
 
-def _source_fingerprints(paths):
+def _source_fingerprints(paths, previous_hashes=None):
     hashes = {}
     errors = {}
+    previous_hashes = previous_hashes or {}
     for path in paths:
         source_name = _source_name(path)
         try:
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            stat_result = path.stat()
+            size = stat_result.st_size
+            mtime = stat_result.st_mtime
         except OSError as exc:
             errors[source_name] = f"{type(exc).__name__}: {exc}"
-        else:
-            hashes[source_name] = digest
+            continue
+        saved = previous_hashes.get(source_name)
+        digest = None
+        if isinstance(saved, dict):
+            # Reuse the saved hash when the file's size and mtime are unchanged,
+            # skipping the expensive full-file SHA-256 re-read.
+            if saved.get("size") == size and saved.get("mtime") == mtime:
+                digest = saved.get("hash")
+        # A missing manifest entry, an old plain-string hash, or a changed
+        # size/mtime means the file must be re-hashed in full below.
+        if not digest:
+            try:
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError as exc:
+                errors[source_name] = f"{type(exc).__name__}: {exc}"
+                continue
+        hashes[source_name] = {"hash": digest, "size": size, "mtime": mtime}
     return hashes, errors
 
 
@@ -171,10 +198,115 @@ def _remove_saved_index():
             path.unlink()
 
 
+def _apply_index_delta(vectorstore, sources, changed_sources, removed_sources, hash_errors, previous):
+    """Apply an incremental delta to an existing FAISS index.
+
+    Vectors belonging to removed and changed sources are deleted, and vectors
+    are added only for changed sources that load and embed successfully.
+    Unchanged sources are left untouched (their vectors and saved stats are
+    reused).  Returns (vectorstore, report, files) mirroring the manifest's
+    per-source shape, or raises so the caller can fall back to a full rebuild.
+    """
+    changed_set = set(changed_sources)
+    removed_set = set(removed_sources)
+    targets = removed_set | changed_set
+
+    ids_to_delete = []
+    for doc_id in list(vectorstore.index_to_docstore_id.values()):
+        doc = vectorstore.docstore.search(doc_id)
+        if isinstance(doc, Document) and doc.metadata.get("source_file") in targets:
+            ids_to_delete.append(doc_id)
+    if ids_to_delete:
+        vectorstore.delete(ids_to_delete)
+
+    previous_files = (previous or {}).get("files", {})
+    report = {}
+    files = {}
+    for source in sources:
+        entry = {
+            "chunks": 0,
+            "vectors": 0,
+            "error": hash_errors.get(source, ""),
+            "action": "indexed",
+        }
+        report[source] = entry
+        files[source] = {"chunks": 0, "vectors": 0, "error": entry["error"]}
+    for source in removed_sources:
+        report[source] = {
+            "chunks": 0,
+            "vectors": 0,
+            "error": "",
+            "action": "deleted",
+        }
+
+    # Unchanged sources keep their previously saved stats and their vectors.
+    for source in sources:
+        if source in changed_set:
+            continue
+        prev = previous_files.get(source, {})
+        report[source] = {
+            "chunks": int(prev.get("chunks", 0)),
+            "vectors": int(prev.get("vectors", 0)),
+            "error": prev.get("error", ""),
+            "action": "unchanged",
+        }
+        files[source] = {
+            "chunks": int(prev.get("chunks", 0)),
+            "vectors": int(prev.get("vectors", 0)),
+            "error": prev.get("error", ""),
+        }
+
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=1500,
+        chunk_overlap=200,
+    )
+    chunks_by_source = {}
+    for path in _document_paths():
+        source = _source_name(path)
+        if source not in changed_set or source in hash_errors:
+            continue
+        try:
+            documents = _load_source_documents(path)
+            chunks = splitter.split_documents(documents)
+            if not chunks:
+                raise ValueError("The file contains no indexable text.")
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {exc}"
+            report[source]["error"] = message
+            files[source]["error"] = message
+            continue
+        report[source]["chunks"] = len(chunks)
+        files[source]["chunks"] = len(chunks)
+        chunks_by_source[source] = chunks
+
+    for source, chunks in chunks_by_source.items():
+        before = getattr(getattr(vectorstore, "index", None), "ntotal", 0)
+        try:
+            vectorstore.add_documents(chunks)
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {exc}"
+            report[source]["error"] = message
+            files[source]["error"] = message
+            continue
+        after = getattr(getattr(vectorstore, "index", None), "ntotal", before)
+        source_vectors = after - before
+        if source_vectors != len(chunks):
+            raise ValueError(
+                f"FAISS added {source_vectors} vectors for {len(chunks)} chunks."
+            )
+        report[source]["vectors"] = source_vectors
+        files[source]["vectors"] = source_vectors
+
+    return vectorstore, report, files
+
+
+RETRIEVAL_SCORE_THRESHOLD = 1.0  # relevance score threshold; 1.0 = most similar
+
+
 def _retriever(vectorstore):
     return vectorstore.as_retriever(
-        search_type="similarity",
-        search_kwargs={"k": 4},
+        search_type="similarity_score_threshold",
+        search_kwargs={"k": 4, "score_threshold": RETRIEVAL_SCORE_THRESHOLD},
     )
 
 
@@ -244,8 +376,9 @@ def get_retriever(force_rebuild=False):
 
     paths = _document_paths()
     sources = sorted(_source_name(path) for path in paths)
-    hashes, hash_errors = _source_fingerprints(paths)
     previous = _read_index_manifest()
+    previous_hashes = (previous or {}).get("hashes", {})
+    hashes, hash_errors = _source_fingerprints(paths, previous_hashes)
     index_file = FAISS_DIR / "index.faiss"
     metadata_file = FAISS_DIR / "index.pkl"
     has_index = index_file.is_file() and metadata_file.is_file()
@@ -284,13 +417,78 @@ def get_retriever(force_rebuild=False):
             return None
 
     old_sources = set(previous.get("sources", [])) if previous else set()
-    for source in sorted(old_sources - set(sources)):
+    removed_sources = sorted(old_sources - set(sources))
+    for source in removed_sources:
         last_index_report[source] = {
             "chunks": 0,
             "vectors": 0,
             "error": "",
             "action": "deleted",
         }
+
+    changed_sources = sorted(
+        source
+        for source in sources
+        if source in hash_errors
+        or source not in old_sources
+        or previous_hashes.get(source) != hashes.get(source)
+    )
+
+    # --- Incremental indexing ------------------------------------------------
+    # Reuse the saved FAISS index: remove vectors for deleted/changed sources
+    # and add vectors only for newly/changed sources, leaving unchanged
+    # sources untouched.  Falls through to a full rebuild when the saved
+    # index cannot be loaded or the delta cannot be applied.
+    vectorstore = None
+    delta_report = None
+    delta_files = None
+    if not force_rebuild and has_index and (removed_sources or changed_sources):
+        try:
+            candidate = FAISS.load_local(
+                str(FAISS_DIR),
+                get_embeddings(),
+                allow_dangerous_deserialization=True,
+            )
+        except Exception:
+            candidate = None
+        if candidate is not None:
+            try:
+                vectorstore, delta_report, delta_files = _apply_index_delta(
+                    candidate,
+                    sources,
+                    changed_sources,
+                    removed_sources,
+                    hash_errors,
+                    previous,
+                )
+            except Exception:
+                vectorstore = None
+
+    if vectorstore is not None:
+        vector_count = getattr(
+            getattr(vectorstore, "index", None),
+            "ntotal",
+            0,
+        )
+        if vector_count == 0:
+            _remove_saved_index()
+            last_index_report = {**last_index_report, **delta_report}
+            _persist_index_manifest(sources, hashes, delta_files)
+            return None
+        try:
+            FAISS_DIR.mkdir(parents=True, exist_ok=True)
+            vectorstore.save_local(str(FAISS_DIR))
+        except Exception as exc:
+            last_index_error = f"Could not save the document index: {exc}"
+            print(f"[FAISS] {last_index_error}; falling back to full rebuild.")
+        else:
+            _persist_index_manifest(sources, hashes, delta_files)
+            last_index_report = {**last_index_report, **delta_report}
+            total_chunks = sum(item["chunks"] for item in delta_report.values())
+            print(
+                f"[FAISS] Indexed {total_chunks} chunks into {vector_count} vectors (incremental)."
+            )
+            return _retriever(vectorstore)
 
     report = {
         source: {

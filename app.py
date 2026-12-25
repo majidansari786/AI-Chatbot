@@ -1,3 +1,4 @@
+import glob
 import hashlib
 import json
 import os
@@ -6,6 +7,10 @@ from pathlib import Path
 from uuid import uuid4
 
 import bcrypt
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import networkx as nx
 import streamlit as st
 from langchain_core.messages import AIMessage, HumanMessage
 from openai import APIError
@@ -126,8 +131,19 @@ if not st.session_state.get("authenticated"):
     _render_login_form()
     st.stop()
 
-CHAT_HISTORY_FILE = BASE_DIR / "chat_history.json"
 WELCOME_MESSAGE = "Hello! I can answer questions using the documents you upload."
+
+
+def chat_history_file_for(username=None):
+    """Return the chat history file for the given authenticated user.
+
+    Each user gets their own file (chat_history_<username>.json) so users only
+    ever see their own chats. Falls back to the shared chat_history.json when no
+    username is available.
+    """
+    if username:
+        return BASE_DIR / f"chat_history_{username}.json"
+    return BASE_DIR / "chat_history.json"
 
 
 def create_chat():
@@ -139,10 +155,12 @@ def create_chat():
 
 
 def load_chats():
-    if not CHAT_HISTORY_FILE.is_file():
+    username = st.session_state.get("username")
+    history_file = chat_history_file_for(username)
+    if not history_file.is_file():
         return {}
     try:
-        saved = json.loads(CHAT_HISTORY_FILE.read_text(encoding="utf-8"))
+        saved = json.loads(history_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         st.warning(f"Could not read saved chat history: {exc}")
         return {}
@@ -179,7 +197,9 @@ def save_chats():
         }
         for chat_id, chat in st.session_state.chats.items()
     }
-    temporary_path = CHAT_HISTORY_FILE.with_suffix(".tmp")
+    username = st.session_state.get("username")
+    history_file = chat_history_file_for(username)
+    temporary_path = history_file.with_suffix(".tmp")
     try:
         temporary_path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2),
@@ -253,6 +273,62 @@ if is_admin():
     )
 else:
     st.sidebar.caption("Document upload and index rebuild are admin-only.")
+
+st.sidebar.divider()
+with st.sidebar.expander("🕸️ Knowledge Graph", expanded=False):
+    kg = getattr(prompt, "knowledge_graph", None)
+    if kg is None or kg.number_of_nodes() == 0:
+        st.caption("No knowledge graph data available.")
+    else:
+        try:
+            fig, ax = plt.subplots(figsize=(5.5, 3.6))
+            pos = nx.spring_layout(kg, seed=42)
+            nx.draw(
+                kg,
+                pos,
+                ax=ax,
+                with_labels=True,
+                node_size=600,
+                font_size=8,
+                font_color="#1a1a1a",
+                node_color="#90caf9",
+                edge_color="#546e7a",
+                arrows=True,
+                arrowsize=12,
+            )
+            edge_labels = nx.get_edge_attributes(kg, "relation")
+            if edge_labels:
+                nx.draw_networkx_edge_labels(
+                    kg,
+                    pos,
+                    ax=ax,
+                    edge_labels=edge_labels,
+                    font_size=7,
+                    label_pos=0.5,
+                )
+            ax.set_axis_off()
+            st.pyplot(fig, use_container_width=True)
+            plt.close(fig)
+            st.caption(
+                f"{kg.number_of_nodes()} entities · {kg.number_of_edges()} relationships"
+            )
+        except Exception as exc:  # pragma: no cover - visualization is best-effort
+            st.caption(f"Could not render knowledge graph: {exc}")
+
+if is_admin():
+    st.sidebar.divider()
+    st.sidebar.subheader("👥 All users' chat histories")
+    user_files = sorted(glob.glob(str(BASE_DIR / "chat_history_*.json")))
+    if not user_files:
+        st.sidebar.caption("No per-user chat history files found.")
+    for path in user_files:
+        username = Path(path).stem[len("chat_history_"):]
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            count = len(data)
+        except Exception:
+            count = 0
+        st.sidebar.caption(f"{username}: {count} chat(s)")
 
 st.title("🤖 Xavier AI — Chat with Documents")
 
@@ -352,19 +428,30 @@ if "evaluation" in st.session_state:
     st.dataframe(rows, use_container_width=True)
     st.dataframe(fallback_rows, use_container_width=True)
 
+# A follow-up question chosen from the suggested questions takes precedence
+# over freshly typed input.
+pending_follow_up = st.session_state.pop("pending_follow_up", None)
 user_input = st.chat_input("Ask about your documents...")
-if user_input:
-    current_chat["messages"].append(HumanMessage(content=user_input))
+effective_input = pending_follow_up or user_input
+
+if effective_input:
+    # Clear stale suggestions from a previous turn before processing this input.
+    st.session_state.follow_up_questions = []
+    current_chat["messages"].append(HumanMessage(content=effective_input))
     if current_chat["title"] == "New chat":
-        current_chat["title"] = user_input[:40] + ("..." if len(user_input) > 40 else "")
+        current_chat["title"] = effective_input[:40] + (
+            "..." if len(effective_input) > 40 else ""
+        )
     save_chats()
 
     with st.chat_message("user", avatar="🧑"):
-        st.markdown(user_input)
+        st.markdown(effective_input)
     with st.chat_message("assistant", avatar="🤖"):
         with st.spinner("Searching your documents and generating an answer..."):
             try:
-                result = handle_user_query(user_input, current_chat["messages"][:-1])
+                result = handle_user_query(
+                    effective_input, current_chat["messages"][:-1]
+                )
             except (APIError, OSError, RuntimeError, ValueError) as exc:
                 error_message = prompt.safe_error_message(exc)
                 st.error(f"Request failed: {error_message}")
@@ -389,3 +476,27 @@ if user_input:
     )
     current_chat["messages"].append(AIMessage(content=answer))
     save_chats()
+
+    # Generate suggested follow-up questions derived from the answer content
+    # and sources, so the user can keep the conversation going with one click.
+    try:
+        suggestions = prompt.suggest_follow_up_questions(
+            effective_input, answer, sources
+        )
+    except Exception:
+        suggestions = []
+    st.session_state.follow_up_questions = suggestions
+
+# Render suggested follow-up questions as clickable buttons.
+suggestions = st.session_state.get("follow_up_questions") or []
+if suggestions:
+    st.caption("Suggested follow-up questions:")
+    columns = st.columns(min(3, len(suggestions)))
+    for index, suggestion in enumerate(suggestions):
+        if columns[index % len(columns)].button(
+            suggestion,
+            key=f"followup_{st.session_state.current_chat_id}_{index}",
+            use_container_width=True,
+        ):
+            st.session_state.pending_follow_up = suggestion
+            st.rerun()

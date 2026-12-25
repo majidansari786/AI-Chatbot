@@ -1,4 +1,5 @@
 import os
+import re
 
 import dotenv
 from langchain_classic.chains import RetrievalQA
@@ -9,6 +10,7 @@ from openai import APIError
 from chat_core import (
     CUSTOM_PROMPT,
     FALLBACK_ANSWER,
+    QA_PROMPT,
     answer_from_evidence as _shared_answer_from_evidence,
     create_answer_llm,
     run_routed_query,
@@ -58,7 +60,7 @@ def _create_qa_chain(retriever):
         llm=llm,
         retriever=retriever,
         chain_type="stuff",
-        chain_type_kwargs={"prompt": CUSTOM_PROMPT},
+        chain_type_kwargs={"prompt": QA_PROMPT},
         return_source_documents=True,
     )
 
@@ -189,8 +191,37 @@ def _answer_from_evidence(query, documents, graph_facts):
     )
 
 
+# Pronouns/ellipsis that signal the query refers to an earlier turn, so it must
+# still be rewritten. Interrogatives (what, who, where, ...) are intentionally
+# excluded: they open standalone questions rather than referencing prior turns.
+_REFERENCE_PRONOUNS = (
+    "he", "she", "it", "they",
+    "him", "her", "them",
+    "his", "its", "their", "theirs",
+    "this", "that", "these", "those",
+    "himself", "herself", "itself", "themselves",
+    "myself", "yourself", "yourselves", "ourselves",
+)
+_REFERENCE_RE = re.compile(
+    r"\b(" + "|".join(_REFERENCE_PRONOUNS) + r")\b", re.IGNORECASE
+)
+_ELLIPSIS_RE = re.compile(r"\.\.\.|\u2026")
+
+
+def _is_self_contained(query: str) -> bool:
+    """Return True when the query shows no clear reference to prior turns.
+
+    A query is treated as self-contained (and skipped for rewriting) when it
+    contains no personal/possessive/demonstrative pronouns and no ellipsis that
+    would point at earlier conversation turns.
+    """
+    return not _REFERENCE_RE.search(query) and not _ELLIPSIS_RE.search(query)
+
+
 def _rewrite_query(query: str, history) -> str:
     if not history:
+        return query
+    if _is_self_contained(query):
         return query
 
     formatted_history = []
@@ -243,6 +274,7 @@ def handle_user_query(query: str, history=None) -> dict:
         portal_retriever_factory=get_portal_retriever,
         llm_factory=_create_llm,
         route_decision=route_decision,
+        history=history or [],
     )
     print(
         "[Sources] "
@@ -255,3 +287,51 @@ def handle_user_query(query: str, history=None) -> dict:
         "sources": result["sources"],
         "route": result["route"],
     }
+
+
+FOLLOW_UP_PROMPT = ChatPromptTemplate.from_messages([
+    (
+        "system",
+        """You are Xavier, a helpful document-grounded assistant.
+Given a user's question, the assistant's answer, and the sources used, generate
+2-3 short, relevant follow-up questions the user might ask next to continue the
+conversation. Base them on the answer content and the available sources. Do not
+repeat the original question. Return only the questions, one per line, without
+numbering, bullets, or extra preamble.""",
+    ),
+    ("human", "Question: {question}\n\nAnswer: {answer}\n\nSources: {sources}"),
+])
+
+
+def suggest_follow_up_questions(question, answer, sources):
+    """Generate 2-3 suggested follow-up questions from an answer and its sources.
+
+    Returns a list of short question strings (up to 3). Returns an empty list
+    when the LLM is unavailable or generation fails, so the caller can degrade
+    gracefully without breaking the chat flow.
+    """
+    if not GROQ_API_KEY:
+        return []
+    llm = _create_llm()
+    if llm is None:
+        return []
+    sources_text = ", ".join(sources) if sources else "none"
+    try:
+        response = llm.invoke(
+            FOLLOW_UP_PROMPT.format_messages(
+                question=question,
+                answer=answer,
+                sources=sources_text,
+            )
+        )
+    except Exception:
+        return []
+    content = getattr(response, "content", "") or ""
+    if not isinstance(content, str) or not content.strip():
+        return []
+    suggestions = []
+    for line in content.splitlines():
+        line = re.sub(r"^[\d\-\*\.\s]+", "", line).strip()
+        if line and line.lower() != question.strip().lower() and len(suggestions) < 3:
+            suggestions.append(line)
+    return suggestions
