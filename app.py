@@ -7,10 +7,6 @@ from pathlib import Path
 from uuid import uuid4
 
 import bcrypt
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import networkx as nx
 import streamlit as st
 from langchain_core.messages import AIMessage, HumanMessage
 from openai import APIError
@@ -205,7 +201,7 @@ def save_chats():
             json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        temporary_path.replace(CHAT_HISTORY_FILE)
+        temporary_path.replace(history_file)
     except OSError as exc:
         st.error(f"Could not save chat history: {exc}")
 
@@ -306,37 +302,30 @@ with st.sidebar.expander("🕸️ Knowledge Graph", expanded=False):
         st.caption("No knowledge graph data available.")
     else:
         try:
-            fig, ax = plt.subplots(figsize=(5.5, 3.6))
-            pos = nx.spring_layout(kg, seed=42)
-            nx.draw(
-                kg,
-                pos,
-                ax=ax,
-                with_labels=True,
-                node_size=600,
-                font_size=8,
-                font_color="#1a1a1a",
-                node_color="#90caf9",
-                edge_color="#546e7a",
-                arrows=True,
-                arrowsize=12,
-            )
-            edge_labels = nx.get_edge_attributes(kg, "relation")
-            if edge_labels:
-                nx.draw_networkx_edge_labels(
-                    kg,
-                    pos,
-                    ax=ax,
-                    edge_labels=edge_labels,
-                    font_size=7,
-                    label_pos=0.5,
+            nodes = [
+                {"entity": node_id, "name": attributes.get("name", node_id)}
+                for node_id, attributes in sorted(kg.nodes(data=True))
+            ]
+            relationships = [
+                {
+                    "source": source,
+                    "relation": attributes.get("relation", ""),
+                    "target": target,
+                    "source_file": attributes.get("source_file", ""),
+                    "chunk_id": attributes.get("chunk_id", ""),
+                }
+                for source, target, key, attributes in sorted(
+                    kg.edges(keys=True, data=True),
+                    key=lambda edge: (edge[0], edge[1], edge[2]),
                 )
-            ax.set_axis_off()
-            st.pyplot(fig, use_container_width=True)
-            plt.close(fig)
-            st.caption(
+            ]
+            st.write(
                 f"{kg.number_of_nodes()} entities · {kg.number_of_edges()} relationships"
             )
+            st.write("**Entities**")
+            st.write(nodes)
+            st.write("**Relationships**")
+            st.write(relationships)
         except Exception as exc:  # pragma: no cover - visualization is best-effort
             st.caption(f"Could not render knowledge graph: {exc}")
 
