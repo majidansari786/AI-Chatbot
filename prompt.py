@@ -1,4 +1,5 @@
 import os
+import re
 
 import dotenv
 from langchain_classic.chains import RetrievalQA
@@ -9,6 +10,7 @@ from openai import APIError
 from chat_core import (
     CUSTOM_PROMPT,
     FALLBACK_ANSWER,
+    QA_PROMPT,
     answer_from_evidence as _shared_answer_from_evidence,
     create_answer_llm,
     run_routed_query,
@@ -45,6 +47,19 @@ language. Return only the rewritten question.""",
     ("human", "Recent conversation:\n{history}\n\nLatest question:\n{question}"),
 ])
 
+FOLLOW_UP_PROMPT = ChatPromptTemplate.from_messages([
+    (
+        "system",
+        """You are Xavier, a document-grounded assistant.
+Given an assistant's answer and the document context it was based on, suggest
+2 or 3 short follow-up questions a user would likely ask next to continue the
+conversation. Base the questions on the answer and context. Do not repeat the
+question that produced this answer. Return only the questions, one per line,
+without numbering or bullets.""",
+    ),
+    ("human", "Answer:\n{answer}\n\nDocument context:\n{context}"),
+])
+
 
 def _create_llm():
     return create_answer_llm(GROQ_API_KEY)
@@ -58,7 +73,7 @@ def _create_qa_chain(retriever):
         llm=llm,
         retriever=retriever,
         chain_type="stuff",
-        chain_type_kwargs={"prompt": CUSTOM_PROMPT},
+        chain_type_kwargs={"prompt": QA_PROMPT},
         return_source_documents=True,
     )
 
@@ -189,8 +204,37 @@ def _answer_from_evidence(query, documents, graph_facts):
     )
 
 
+# Pronouns/ellipsis that signal the query refers to an earlier turn, so it must
+# still be rewritten. Interrogatives (what, who, where, ...) are intentionally
+# excluded: they open standalone questions rather than referencing prior turns.
+_REFERENCE_PRONOUNS = (
+    "he", "she", "it", "they",
+    "him", "her", "them",
+    "his", "its", "their", "theirs",
+    "this", "that", "these", "those",
+    "himself", "herself", "itself", "themselves",
+    "myself", "yourself", "yourselves", "ourselves",
+)
+_REFERENCE_RE = re.compile(
+    r"\b(" + "|".join(_REFERENCE_PRONOUNS) + r")\b", re.IGNORECASE
+)
+_ELLIPSIS_RE = re.compile(r"\.\.\.|\u2026")
+
+
+def _is_self_contained(query: str) -> bool:
+    """Return True when the query shows no clear reference to prior turns.
+
+    A query is treated as self-contained (and skipped for rewriting) when it
+    contains no personal/possessive/demonstrative pronouns and no ellipsis that
+    would point at earlier conversation turns.
+    """
+    return not _REFERENCE_RE.search(query) and not _ELLIPSIS_RE.search(query)
+
+
 def _rewrite_query(query: str, history) -> str:
     if not history:
+        return query
+    if _is_self_contained(query):
         return query
 
     formatted_history = []
@@ -243,6 +287,7 @@ def handle_user_query(query: str, history=None) -> dict:
         portal_retriever_factory=get_portal_retriever,
         llm_factory=_create_llm,
         route_decision=route_decision,
+        history=history or [],
     )
     print(
         "[Sources] "
@@ -255,3 +300,31 @@ def handle_user_query(query: str, history=None) -> dict:
         "sources": result["sources"],
         "route": result["route"],
     }
+
+
+def generate_follow_up_questions(answer: str, context: str = "") -> list[str]:
+    """Suggest 2-3 follow-up questions derived from an answer and its context.
+
+    Uses the configured Groq LLM. Returns an empty list when no API key is
+    configured or when question generation fails, so the chat flow never breaks.
+    """
+    if not GROQ_API_KEY:
+        return []
+    llm = _create_llm()
+    if llm is None:
+        return []
+    try:
+        response = llm.invoke(
+            FOLLOW_UP_PROMPT.format_messages(answer=answer, context=context)
+        )
+        content = response.content if isinstance(response.content, str) else ""
+        questions = [line.strip() for line in content.splitlines() if line.strip()]
+        cleaned = []
+        for question in questions:
+            question = re.sub(r"^\s*(\d+[\.\)]|[-•*])\s*", "", question).strip()
+            if question:
+                cleaned.append(question)
+        return cleaned[:3]
+    except (APIError, OSError, RuntimeError, ValueError) as exc:
+        print(f"[Follow-up] Failed to generate follow-up questions: {exc}")
+        return []
