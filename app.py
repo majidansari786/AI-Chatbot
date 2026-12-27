@@ -1,8 +1,7 @@
-import glob
 import hashlib
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -85,22 +84,58 @@ def require_role(role: str) -> None:
         st.stop()
 
 
+_LOGIN_ATTEMPT_LIMIT = 5
+_LOCKOUT_MINUTES = 15
+
+
+def _is_login_locked() -> bool:
+    locked_until = st.session_state.get("login_locked_until")
+    if locked_until is None:
+        return False
+    return datetime.now() < locked_until
+
+
+def _record_failed_login() -> None:
+    attempts = st.session_state.get("login_attempts", 0) + 1
+    st.session_state.login_attempts = attempts
+    if attempts >= _LOGIN_ATTEMPT_LIMIT:
+        st.session_state.login_locked_until = datetime.now() + timedelta(
+            minutes=_LOCKOUT_MINUTES
+        )
+
+
 def _render_login_form() -> None:
     st.title("🔐 Xavier AI — Sign in")
     credentials, admin_users = _load_auth_config()
     username = st.text_input("Username")
     password = st.text_input("Password", type="password")
+
+    if _is_login_locked():
+        locked_until = st.session_state.get("login_locked_until")
+        remaining = int((locked_until - datetime.now()).total_seconds() // 60) + 1
+        st.error(
+            f"Too many failed login attempts. Try again in {remaining} minute(s)."
+        )
+        st.stop()
+
     if st.button("Sign in", use_container_width=True):
         stored_hash = credentials.get(username)
         if stored_hash and _verify_password(password, stored_hash):
             st.session_state.authenticated = True
+            st.session_state.auth_timestamp = datetime.now()
             st.session_state.username = username
             st.session_state.user_role = (
                 "admin" if username in admin_users else "user"
             )
+            st.session_state.login_attempts = 0
+            st.session_state.login_locked_until = None
             st.rerun()
         else:
-            st.error("Invalid username or password.")
+            _record_failed_login()
+            attempts_left = _LOGIN_ATTEMPT_LIMIT - st.session_state.login_attempts
+            st.error(
+                f"Invalid username or password. {attempts_left} attempt(s) remaining."
+            )
     st.caption(
         "Configure credentials in st.secrets ([credentials] table) or via "
         "ADMIN_PASSWORD_HASH / USER_PASSWORD_HASH in .env."
@@ -115,12 +150,31 @@ st.set_page_config(
 )
 
 # Auth session-state defaults.
+SESSION_TIMEOUT_MINUTES = 30
+
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
 if "user_role" not in st.session_state:
     st.session_state.user_role = None
 if "username" not in st.session_state:
     st.session_state.username = None
+if "auth_timestamp" not in st.session_state:
+    st.session_state.auth_timestamp = None
+
+# Session timeout: expire authenticated sessions after SESSION_TIMEOUT_MINUTES.
+if st.session_state.get("authenticated"):
+    auth_timestamp = st.session_state.get("auth_timestamp")
+    if auth_timestamp is None:
+        # Defensive: authenticated but no timestamp — force re-login.
+        st.session_state.authenticated = False
+        st.session_state.username = None
+        st.session_state.user_role = None
+    elif datetime.now() - auth_timestamp > timedelta(minutes=SESSION_TIMEOUT_MINUTES):
+        st.session_state.authenticated = False
+        st.session_state.username = None
+        st.session_state.user_role = None
+        st.session_state.auth_timestamp = None
+        st.info("Your session has expired. Please sign in again.")
 
 # Login gate: nothing below this runs until the user signs in.
 if not st.session_state.get("authenticated"):
@@ -253,6 +307,18 @@ if prompt.index_update_error:
     st.warning(f"Document index update issues: {prompt.index_update_error}")
 
 st.sidebar.title("Xavier")
+if st.sidebar.button("🚪 Logout", use_container_width=True):
+    for key in (
+        "authenticated",
+        "user_role",
+        "username",
+        "auth_timestamp",
+        "login_attempts",
+        "login_locked_until",
+    ):
+        st.session_state.pop(key, None)
+    st.rerun()
+
 if is_admin():
     if st.sidebar.button("＋ New chat", use_container_width=True):
         require_role("admin")
@@ -328,21 +394,6 @@ with st.sidebar.expander("🕸️ Knowledge Graph", expanded=False):
             st.write(relationships)
         except Exception as exc:  # pragma: no cover - visualization is best-effort
             st.caption(f"Could not render knowledge graph: {exc}")
-
-if is_admin():
-    st.sidebar.divider()
-    st.sidebar.subheader("👥 All users' chat histories")
-    user_files = sorted(glob.glob(str(BASE_DIR / "chat_history_*.json")))
-    if not user_files:
-        st.sidebar.caption("No per-user chat history files found.")
-    for path in user_files:
-        username = Path(path).stem[len("chat_history_"):]
-        try:
-            data = json.loads(Path(path).read_text(encoding="utf-8"))
-            count = len(data)
-        except Exception:
-            count = 0
-        st.sidebar.caption(f"{username}: {count} chat(s)")
 
 st.title("🤖 Xavier AI — Chat with Documents")
 
