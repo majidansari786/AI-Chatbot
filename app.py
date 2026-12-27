@@ -294,6 +294,7 @@ if "chats" not in st.session_state:
 if st.session_state.current_chat_id not in st.session_state.chats:
     st.session_state.current_chat_id = next(iter(st.session_state.chats))
 current_chat = st.session_state.chats[st.session_state.current_chat_id]
+current_chat_id = st.session_state.current_chat_id
 
 if "follow_ups" not in st.session_state:
     st.session_state.follow_ups = {}
